@@ -1,0 +1,295 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <limits.h>
+
+#define LOCK_COUNT 16
+#define LOAD_FACTOR_THRESHOLD 0.75
+
+/* ================= Node ================= */
+
+typedef struct Node {
+    char *key;
+    int value;
+    struct Node *next;
+} Node;
+
+/* ================= HashMap ================= */
+
+typedef struct HashMap {
+    Node **buckets;
+
+    atomic_size_t size;
+    atomic_size_t capacity;
+
+    /* ✔ 核心修复：版本号，用于解决 resize 幽灵问题 */
+    atomic_size_t version;
+
+    pthread_rwlock_t locks[LOCK_COUNT];
+} HashMap;
+
+/* ================= Error ================= */
+
+typedef enum {
+    HM_OK = 0,
+    HM_ERROR,
+    HM_NOT_FOUND,
+    HM_FULL
+} HashMapError;
+
+/* ================= hash ================= */
+
+static size_t hashFunc(const char *key, size_t cap) {
+    uint64_t h = 5381;
+    unsigned char c;
+
+    while ((c = (unsigned char)*key++)) {
+        h = ((h << 5) + h) + c;
+    }
+
+    return (size_t)((h ^ (h >> 16)) % cap);
+}
+
+/* ================= safe copy ================= */
+
+static char *copyString(const char *s) {
+    size_t len = strlen(s);
+    char *p = (char *)malloc(len + 1);
+    if (!p) return NULL;
+    memcpy(p, s, len + 1);
+    return p;
+}
+
+/* ================= lock ================= */
+
+static pthread_rwlock_t* getLock(HashMap *map, size_t idx) {
+    return &map->locks[idx % LOCK_COUNT];
+}
+
+/* ================= load factor ================= */
+
+static double loadFactor(HashMap *map) {
+    size_t sz = atomic_load_explicit(&map->size, memory_order_relaxed);
+    size_t cap = atomic_load_explicit(&map->capacity, memory_order_acquire);
+
+    if (cap == 0) return 0.0;
+    return (double)sz / (double)cap;
+}
+
+/* ================= capacity safety ================= */
+
+static int canExpand(size_t cap) {
+    return cap <= (SIZE_MAX - 1) / 2;
+}
+
+/* ================= resize ================= */
+
+static int resize(HashMap *map) {
+    size_t oldCap = atomic_load(&map->capacity);
+
+    if (!canExpand(oldCap)) return 0;
+
+    size_t newCap = oldCap * 2;
+
+    Node **newBuckets = calloc(newCap, sizeof(Node*));
+    if (!newBuckets) return 0;
+
+    for (size_t i = 0; i < oldCap; i++) {
+        Node *cur = map->buckets[i];
+
+        while (cur) {
+            Node *next = cur->next;
+
+            size_t idx = hashFunc(cur->key, newCap);
+            cur->next = newBuckets[idx];
+            newBuckets[idx] = cur;
+
+            cur = next;
+        }
+    }
+
+    free(map->buckets);
+    map->buckets = newBuckets;
+
+    atomic_store_explicit(&map->capacity, newCap, memory_order_release);
+
+    /* ✔ version +1：解决 resize 窗口幽灵问题 */
+    atomic_fetch_add_explicit(&map->version, 1, memory_order_release);
+
+    return 1;
+}
+
+/* ================= create ================= */
+
+HashMap *createHashMap(size_t cap) {
+    HashMap *map = malloc(sizeof(HashMap));
+    if (!map) return NULL;
+
+    map->buckets = calloc(cap, sizeof(Node*));
+    if (!map->buckets) {
+        free(map);
+        return NULL;
+    }
+
+    atomic_init(&map->size, 0);
+    atomic_init(&map->capacity, cap);
+    atomic_init(&map->version, 0);
+
+    for (int i = 0; i < LOCK_COUNT; i++) {
+        pthread_rwlock_init(&map->locks[i], NULL);
+    }
+
+    return map;
+}
+
+/* ================= put ================= */
+
+int put(HashMap *map, const char *key, int value) {
+    if (!map || !key || key[0] == '\0') return 0;
+
+retry:
+    size_t v1 = atomic_load_explicit(&map->version, memory_order_acquire);
+    size_t cap = atomic_load_explicit(&map->capacity, memory_order_acquire);
+
+    size_t idx = hashFunc(key, cap);
+    pthread_rwlock_t *lock = getLock(map, idx);
+
+    pthread_rwlock_wrlock(lock);
+
+    /* ✔ version check：防止 resize 导致桶错位 */
+    size_t v2 = atomic_load_explicit(&map->version, memory_order_acquire);
+    if (v1 != v2) {
+        pthread_rwlock_unlock(lock);
+        goto retry;
+    }
+
+    Node *cur = map->buckets[idx];
+    while (cur) {
+        if (strcmp(cur->key, key) == 0) {
+            cur->value = value;
+            pthread_rwlock_unlock(lock);
+            return 1;
+        }
+        cur = cur->next;
+    }
+
+    Node *node = malloc(sizeof(Node));
+    if (!node) {
+        pthread_rwlock_unlock(lock);
+        return 0;
+    }
+
+    node->key = copyString(key);
+    if (!node->key) {
+        free(node);
+        pthread_rwlock_unlock(lock);
+        return 0;
+    }
+
+    node->value = value;
+    node->next = map->buckets[idx];
+    map->buckets[idx] = node;
+
+    atomic_fetch_add_explicit(&map->size, 1, memory_order_relaxed);
+
+    pthread_rwlock_unlock(lock);
+
+    /* resize trigger */
+    if (loadFactor(map) > LOAD_FACTOR_THRESHOLD) {
+
+        for (int i = 0; i < LOCK_COUNT; i++)
+            pthread_rwlock_wrlock(&map->locks[i]);
+
+        if (loadFactor(map) > LOAD_FACTOR_THRESHOLD) {
+            resize(map);
+        }
+
+        for (int i = 0; i < LOCK_COUNT; i++)
+            pthread_rwlock_unlock(&map->locks[i]);
+    }
+
+    return 1;
+}
+
+/* ================= get ================= */
+
+int get(HashMap *map, const char *key, int *out) {
+    if (!map || !key || !out) return 0;
+
+retry:
+    size_t v1 = atomic_load_explicit(&map->version, memory_order_acquire);
+    size_t cap = atomic_load_explicit(&map->capacity, memory_order_acquire);
+
+    size_t idx = hashFunc(key, cap);
+    pthread_rwlock_t *lock = getLock(map, idx);
+
+    pthread_rwlock_rdlock(lock);
+
+    size_t v2 = atomic_load_explicit(&map->version, memory_order_acquire);
+    if (v1 != v2) {
+        pthread_rwlock_unlock(lock);
+        goto retry;
+    }
+
+    Node *cur = map->buckets[idx];
+    while (cur) {
+        if (strcmp(cur->key, key) == 0) {
+            *out = cur->value;
+            pthread_rwlock_unlock(lock);
+            return 1;
+        }
+        cur = cur->next;
+    }
+
+    pthread_rwlock_unlock(lock);
+    return 0;
+}
+
+/* ================= remove ================= */
+
+int removeKey(HashMap *map, const char *key) {
+    if (!map || !key) return 0;
+
+retry:
+    size_t v1 = atomic_load_explicit(&map->version, memory_order_acquire);
+    size_t cap = atomic_load_explicit(&map->capacity, memory_order_acquire);
+
+    size_t idx = hashFunc(key, cap);
+    pthread_rwlock_t *lock = getLock(map, idx);
+
+    pthread_rwlock_wrlock(lock);
+
+    size_t v2 = atomic_load_explicit(&map->version, memory_order_acquire);
+    if (v1 != v2) {
+        pthread_rwlock_unlock(lock);
+        goto retry;
+    }
+
+    Node *cur = map->buckets[idx];
+    Node *prev = NULL;
+
+    while (cur) {
+        if (strcmp(cur->key, key) == 0) {
+
+            if (prev) prev->next = cur->next;
+            else map->buckets[idx] = cur->next;
+
+            free(cur->key);
+            free(cur);
+
+            atomic_fetch_sub_explicit(&map->size, 1, memory_order_relaxed);
+
+            pthread_rwlock_unlock(lock);
+            return 1;
+        }
+
+        prev = cur;
+        cur = cur->next;
+    }
+
+    pthread_rwlock_unlock(lock);
+    return 0;
+}
